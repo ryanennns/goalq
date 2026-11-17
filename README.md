@@ -1,0 +1,116 @@
+# goalq
+
+An OpenCode plugin that turns `/goal` into a **backlog**. Queue objectives with `/goalq`, and GoalQ runs
+them one at a time. Each item is handed to OpenCode's built-in `/goal` loop, so the normal reviewer,
+continuation prompts, pause/resume and completion rules still apply.
+
+```text
+/goalq init a new Vue3 TS App
+/goalq create a todo app
+/goalq init a git repo in the app
+/goalq create a GitHub repo for my app
+```
+
+`/goalq` starts the first objective immediately. The rest wait their turn.
+
+## Status
+
+```text
+/goalq status
+```
+
+```text
+Goal queue - 2/4 complete
+[✓] 1. init a new Vue3 TS App
+[×] 2. create a todo app
+    tests failed and the store never mounted
+[~] 3. init a git repo in the app
+    Goal 2 failed and goal 3 is not achievable after that: it needs the app scaffold
+[~] 4. create a GitHub repo for my app
+    Goal 2 failed and goal 4 is not achievable after that: it needs the app scaffold
+
+Paused: Goal 2 failed and goal 3 is not achievable after that: it needs the app scaffold
+Run /goalq resume to continue anyway.
+```
+
+| Marker | Meaning |
+| --- | --- |
+| `[✓]` | The goal's reviewer confirmed it was achieved. |
+| `[×]` | The goal ended without being achieved. |
+| `[~]` | Skipped because the queue paused. |
+| `[>]` | Currently running. |
+| `[ ]` | Waiting in the queue. |
+
+## Failure rules
+
+A failed goal does not automatically stop the queue.
+
+When a goal fails, GoalQ asks the session's model whether the **next** goal is still achievable without
+the failed goal's result:
+
+- **Achievable** — the next goal starts, and the queue continues.
+- **Not achievable** — GoalQ pauses the queue and marks every remaining goal `[~]`.
+- **No usable answer** — GoalQ pauses to be safe.
+
+`/goalq resume` overrides a dependency pause: skipped goals become pending again and the next one starts.
+A user pause or a server restart is not counted as a failure.
+
+## Commands
+
+```text
+/goalq <objective>   append a goal; it starts when the queue is free
+/goalq status        show the backlog
+/goalq resume        continue after a pause (reopens goals marked ~)
+/goalq clear         remove the queue; an already-running /goal keeps going
+/goalq help          show usage
+```
+
+Quotes around an objective are optional and removed, matching `/goal`:
+
+```text
+/goalq "Ship the release"
+```
+
+## Install
+
+GoalQ is a local OpenCode V2 plugin. Add its directory or package name to `plugins` in
+`opencode.json` / `opencode.jsonc`:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["/Users/you/code/goalq"]
+}
+```
+
+OpenCode watches configuration and plugin files, so no restart is needed after the first load.
+
+Requirements:
+
+- OpenCode V2 with the built-in `/goal` command available.
+- A configured model for the session. GoalQ reuses the session's model for the dependency check.
+
+## How it works
+
+- Queue state lives in the plugin's own `ctx.storage`, keyed per session, so it survives turns.
+- `/goalq` calls OpenCode's `goal` command for the current objective and watches the built-in
+  `opencode.goal` RPC's `changed` event.
+- Completion, pause and failure verdicts come from the built-in goal reviewer, not from GoalQ.
+- Queue notices use `resume: false`; only the built-in `/goal` kickoff should start a model turn.
+- Runner updates are serialized per session to avoid two goals starting at once.
+
+## Development
+
+```sh
+npm install
+npm test
+npm run typecheck
+```
+
+The tests drive the plugin with a fake OpenCode context and fake `opencode.goal` RPC, covering enqueueing,
+sequential starts, success, failure, achievability evaluation, `~` skipping, resume, user pauses, and
+status rendering.
+
+## License
+
+MIT
