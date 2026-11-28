@@ -103,6 +103,8 @@ interface Harness {
   readonly notices: string[]
   readonly generations: string[]
   readonly command: { execute: (input: { sessionID: string; prompt: { text: string } }) => Promise<void> }
+  rpcGet(sessionID: string): Promise<unknown>
+  readonly rpcEvents: { name: string; data: unknown }[]
   setAchievable(value: "yes" | "no" | "garbage"): void
 }
 
@@ -112,6 +114,8 @@ async function harness(): Promise<Harness> {
   const commands: { sessionID: string; name: string; text: string }[] = []
   const notices: string[] = []
   const generations: string[] = []
+  const queueHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const queueEvents: { name: string; data: unknown }[] = []
   let achievable: "yes" | "no" | "garbage" = "yes"
   let command: Harness["command"] | undefined
 
@@ -128,8 +132,10 @@ async function harness(): Promise<Harness> {
         }
         goals.create(input.sessionID, input.text)
       },
-      synthetic: async (input: { text: string }) => {
-        notices.push(input.text)
+      synthetic: async (input: { text: string; description: string; resume: boolean }) => {
+        assert.equal(input.description, input.text, "the terminal displays the description")
+        assert.equal(input.resume, false, "notices must not start a turn")
+        notices.push(input.description)
         return {}
       },
       generate: async (input: { prompt: string }) => {
@@ -151,7 +157,22 @@ async function harness(): Promise<Harness> {
       },
       reload: async () => {},
     },
-    rpc: () => goals.client,
+    rpc: Object.assign(() => goals.client, {
+      register: async (
+        _definition: unknown,
+        handlers: Record<string, (input: unknown) => Promise<unknown>>,
+      ) => {
+        for (const [name, handler] of Object.entries(handlers)) queueHandlers.set(name, handler)
+        return {
+          dispose: async () => queueHandlers.clear(),
+          events: {
+            emit: async (name: string, data: unknown) => {
+              queueEvents.push({ name, data })
+            },
+          },
+        }
+      },
+    }),
   }
 
   const runtime = createGoalQ(ctx as unknown as Parameters<typeof createGoalQ>[0])
@@ -166,6 +187,8 @@ async function harness(): Promise<Harness> {
     notices,
     generations,
     command,
+    rpcGet: async (sessionID) => (await queueHandlers.get("get")?.({ sessionID })) ?? null,
+    rpcEvents: queueEvents,
     setAchievable(value) {
       achievable = value
     },
@@ -332,7 +355,7 @@ describe("goalq command", () => {
   test("status works with no queue and clear removes the queue", async () => {
     const test = await harness()
     await run(test.command, "status")
-    assert.match(test.notices.at(-1) ?? "", /No goals are queued/)
+    assert.match(test.notices.at(-1) ?? "", /Goal queue is empty/)
 
     await run(test.command, "goal one")
     await run(test.command, "clear")
@@ -340,7 +363,36 @@ describe("goalq command", () => {
     assert.equal(await queueOf(test.storage), undefined)
 
     await run(test.command, "status")
-    assert.match(test.notices.at(-1) ?? "", /No goals are queued/)
+    assert.match(test.notices.at(-1) ?? "", /Goal queue is empty/)
+  })
+
+  test("list is an alias for status and does not enqueue", async () => {
+    const test = await harness()
+    await run(test.command, "goal one")
+    await run(test.command, "goal two")
+    const before = await queueOf(test.storage)
+
+    await run(test.command, "list")
+    assert.equal(test.notices.at(-1), "Goal queue - 0/2 complete\n[>] 1. goal one\n[ ] 2. goal two")
+
+    const after = await queueOf(test.storage)
+    assert.deepEqual(after, before)
+    assert.equal(test.commands.length, 1)
+  })
+
+  test("the queue rpc exposes the queue and publishes changes", async () => {
+    const test = await harness()
+    await run(test.command, "write the report")
+
+    const queue = (await test.rpcGet(SESSION)) as { items: { objective: string; status: string }[] } | null
+    assert.ok(queue)
+    assert.equal(queue.items[0]?.objective, "write the report")
+    assert.equal(queue.items[0]?.status, "active")
+    assert.deepEqual(test.rpcEvents.at(-1), { name: "changed", data: { sessionID: SESSION } })
+
+    await run(test.command, "clear")
+    assert.equal(await test.rpcGet(SESSION), null)
+    assert.deepEqual(test.rpcEvents.at(-1), { name: "changed", data: { sessionID: SESSION } })
   })
 
   test("a user pause is not counted as a failure", async () => {

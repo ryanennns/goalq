@@ -41,6 +41,15 @@ Run /goalq resume to continue anyway.
 | `[>]` | Currently running. |
 | `[ ]` | Waiting in the queue. |
 
+## Sidebar
+
+The TUI shows a **Goal queue** section below MCP in the session sidebar. It lists this session's goals
+with the same markers as `/goalq list`, shows the completed count, and notes when the queue is paused.
+An empty queue says “No queued goals.” Click the heading to collapse a queue with more than two goals.
+
+The server plugin exposes the queue over a `goalq.queue` RPC, and the TUI half subscribes to its
+`changed` event, so the sidebar updates as goals start and finish without refreshing.
+
 ## Failure rules
 
 A failed goal does not automatically stop the queue.
@@ -60,6 +69,7 @@ A user pause or a server restart is not counted as a failure.
 ```text
 /goalq <objective>   append a goal; it starts when the queue is free
 /goalq status        show the backlog
+/goalq list          alias for status
 /goalq resume        continue after a pause (reopens goals marked ~)
 /goalq clear         remove the queue; an already-running /goal keeps going
 /goalq help          show usage
@@ -83,7 +93,7 @@ GoalQ is a local OpenCode V2 plugin. Add its directory or package name to `plugi
 }
 ```
 
-OpenCode watches configuration and plugin files, so no restart is needed after the first load.
+OpenCode watches configuration and plugin files. If the sidebar does not pick up a change, run `/reload`.
 
 Requirements:
 
@@ -93,6 +103,8 @@ Requirements:
 ## How it works
 
 - Queue state lives in the plugin's own `ctx.storage`, keyed per session, so it survives turns.
+- The server half exposes the queue over the `goalq.queue` RPC and emits `changed` after every write; the
+  TUI half renders it in the session sidebar.
 - `/goalq` calls OpenCode's `goal` command for the current objective and watches the built-in
   `opencode.goal` RPC's `changed` event.
 - Completion, pause and failure verdicts come from the built-in goal reviewer, not from GoalQ.

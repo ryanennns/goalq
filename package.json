@@ -4,7 +4,8 @@
   "description": "OpenCode plugin that queues /goal objectives and runs them in order.",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx"
   },
   "files": [
     "src",
@@ -25,7 +26,11 @@
     "@opencode/plugin": "2.2.7"
   },
   "devDependencies": {
+    "@opencode/theme": "2.2.7",
+    "@opentui/core": "0.8.1",
+    "@opentui/solid": "0.8.1",
     "@types/node": "^24.0.0",
+    "solid-js": "1.9.17",
     "typescript": "^5.9.0"
   }
 }

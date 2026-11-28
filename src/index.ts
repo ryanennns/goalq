@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin"
 import { achievabilityPrompt, parseAchievability, type Achievability } from "./judge.ts"
+import { QueueRpc } from "./rpc.ts"
 import {
   activeItem,
   addItem,
@@ -62,9 +63,10 @@ const PREFIX = "goalq:queue:"
 const MAX_OBJECTIVE = 4_000
 
 const USAGE = [
-  "Usage: /goalq <objective> | status | resume | clear",
+  "Usage: /goalq <objective> | status | list | resume | clear",
   "  /goalq <objective>  append a goal and start it when the queue is free",
   "  /goalq status       show the queue; ✓ succeeded, × failed, ~ skipped, > running",
+  "  /goalq list         alias for status",
   "  /goalq resume       continue after a pause, reopening goals marked ~",
   "  /goalq clear        remove the queue (an already-running /goal keeps going)",
 ].join("\n")
@@ -74,18 +76,21 @@ export function createGoalQ(ctx: Ctx) {
   const locks = new Map<string, Promise<unknown>>()
   let goalCommandAvailable: boolean | undefined
   let disposed = false
+  let publish: ((sessionID: string) => void) | undefined
 
   const readQueue = async (sessionID: string) =>
     decodeQueue(await ctx.storage.get(PREFIX + sessionID).catch(() => undefined))
 
   const writeQueue = async (queue: GoalQueue) => {
     await ctx.storage.set(PREFIX + queue.sessionID, queue as never)
+    publish?.(queue.sessionID)
   }
 
   const notice = async (sessionID: string, text: string) => {
     try {
-      // A notice must not wake the session: only the built-in /goal kickoff should start a turn.
-      await ctx.session.synthetic({ sessionID, text, resume: false, metadata: { source: "goalq" } })
+      // The timeline renders the description, not the synthetic prompt text.
+      // Only the built-in /goal kickoff should start a turn.
+      await ctx.session.synthetic({ sessionID, text, description: text, resume: false, metadata: { source: "goalq" } })
     } catch (error) {
       log("could not post a notice", error)
     }
@@ -124,9 +129,8 @@ export function createGoalQ(ctx: Ctx) {
   }
 
   const showStatus = async (sessionID: string) => {
-    await sync(sessionID)
     const queue = await readQueue(sessionID)
-    await notice(sessionID, queue ? formatQueue(queue) : `No goals are queued for this session.\n\n${USAGE}`)
+    await notice(sessionID, queue ? formatQueue(queue) : "Goal queue is empty. Add a goal with /goalq <objective>.")
   }
 
   const enqueue = async (sessionID: string, objective: string) => {
@@ -436,6 +440,7 @@ export function createGoalQ(ctx: Ctx) {
     const removed = await withLock(sessionID, async () => {
       const queue = await readQueue(sessionID)
       await ctx.storage.remove(PREFIX + sessionID)
+      publish?.(sessionID)
       return queue?.items.length ?? 0
     })
     if (removed === 0) {
@@ -453,7 +458,7 @@ export function createGoalQ(ctx: Ctx) {
     const text = unquote(input.prompt.text.trim())
     const control = text.toLowerCase()
 
-    if (text === "" || control === "status") return showStatus(sessionID)
+    if (text === "" || control === "status" || control === "list") return showStatus(sessionID)
     if (control === "help" || control === "-h" || control === "--help") throw new Error(USAGE)
     if (control === "resume") return resume(sessionID)
     if (control === "clear") return clear(sessionID)
@@ -475,14 +480,25 @@ export function createGoalQ(ctx: Ctx) {
     } while (after !== undefined)
   }
 
-  const setup = async (): Promise<() => void> => {
+  const setup = async (): Promise<() => Promise<void>> => {
     await ctx.command.transform((editor) => {
       editor.add({
         name: "goalq",
-        description: "queue /goal objectives and run them in order [status|resume|clear]",
+        description: "queue /goal objectives and run them in order [status|list|resume|clear]",
         execute: (input) => handleCommand(input),
       })
     })
+
+    const queueRpc = await ctx.rpc.register(QueueRpc, {
+      get: async (input) => {
+        const sessionID = (input as { sessionID?: unknown } | undefined)?.sessionID
+        if (typeof sessionID !== "string") return null
+        return (await readQueue(sessionID)) ?? null
+      },
+    })
+    publish = (sessionID) => {
+      void queueRpc.events.emit("changed", { sessionID }).catch((error) => log("could not publish the queue", error))
+    }
 
     const unsubscribe = goal.events.on("changed", (event) => {
       const data = event.data
@@ -493,9 +509,11 @@ export function createGoalQ(ctx: Ctx) {
 
     void reconcileAll().catch((error) => log("queue reconciliation failed", error))
 
-    return () => {
+    return async () => {
       disposed = true
+      publish = undefined
       unsubscribe()
+      await queueRpc.dispose()
     }
   }
 
