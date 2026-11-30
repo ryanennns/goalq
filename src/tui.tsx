@@ -1,6 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
 import { registerGoalEditor } from "./edit-tui.ts"
+import { jumpToFinish } from "./jump.ts"
 import { checkbox, decodeQueue, type GoalItem, type GoalQueue } from "./queue.ts"
 import { QueueRpc } from "./rpc.ts"
 
@@ -44,6 +45,42 @@ function SidebarQueue(props: { context: Plugin.Context; sessionID: string }) {
   const complete = createMemo(() => items().filter((item) => item.status === "complete").length)
   const total = createMemo(() => items().length)
 
+  const [hovered, setHovered] = createSignal<string>()
+  let jumping = false
+  const finished = (item: GoalItem) =>
+    (item.status === "complete" || item.status === "failed") && item.finishedAt !== undefined
+
+  const jump = async (item: GoalItem, position: number) => {
+    if (jumping) return
+    const route = context.ui.router.current()
+    if (route.type !== "session" || route.sessionID !== props.sessionID) return
+    jumping = true
+    try {
+      const result = await jumpToFinish(item, {
+        root: () => context.renderer.root,
+        messages: () => context.data.session.message.list(props.sessionID) ?? [],
+        pageUp: () => context.keymap.dispatch("session.page.up"),
+        wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+      })
+      if (result === "jumped") return
+      context.ui.toast.show({
+        variant: result === "not-found" ? "warning" : "info",
+        message:
+          result === "never-ran"
+            ? `Goal #${position} was skipped, so it never ran.`
+            : result === "not-finished"
+              ? `Goal #${position} has not finished yet.`
+              : `Could not find the message where goal #${position} finished.`,
+      })
+    } catch (error) {
+      console.error("Failed to jump to the goal's message", error)
+    } finally {
+      jumping = false
+    }
+  }
+
+  const highlight = theme.background.raised.high
+
   const color = (status: GoalItem["status"]) => {
     if (status === "complete") return theme.text.feedback.success.base
     if (status === "failed") return theme.text.feedback.error.base
@@ -84,12 +121,29 @@ function SidebarQueue(props: { context: Plugin.Context; sessionID: string }) {
       <Show when={total() <= 2 || view.open}>
         <For each={items()}>
           {(item, index) => (
-            <box flexDirection="row" gap={1} minWidth={0}>
+            <box
+              flexDirection="row"
+              gap={1}
+              minWidth={0}
+              backgroundColor={hovered() === item.id && finished(item) ? highlight : undefined}
+              onMouseOver={() => setHovered(item.id)}
+              onMouseOut={() => setHovered((current) => (current === item.id ? undefined : current))}
+              onMouseUp={() => {
+                if (context.renderer.getSelection()?.getSelectedText()) return
+                void jump(item, index() + 1)
+              }}
+            >
               <text flexShrink={0} style={{ fg: color(item.status) }}>
                 {checkbox(item.status)}
               </text>
               <text
-                fg={item.status === "pending" || item.status === "skipped" ? theme.text.muted : theme.text.base}
+                fg={
+                  hovered() === item.id && finished(item)
+                    ? theme.text.action.secondary.hovered
+                    : item.status === "pending" || item.status === "skipped"
+                      ? theme.text.muted
+                      : theme.text.base
+                }
                 wrapMode="word"
                 flexGrow={1}
                 flexShrink={1}

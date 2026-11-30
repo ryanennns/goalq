@@ -47,6 +47,12 @@ The TUI shows a **Goal queue** section below MCP in the session sidebar. It list
 with the same markers as `/goalq list`, shows the completed count, and notes when the queue is paused.
 An empty queue says “No queued goals.” Click the heading to collapse a queue with more than two goals.
 
+Hovering a finished goal highlights the background of the whole entry to show it is clickable.
+Click a finished goal (`[✓]` or `[×]`) to scroll the transcript up to the message where it finished: the
+last assistant reply before the goal was marked complete or failed. If that message is older than the
+part of the transcript on screen, the sidebar pages up until it is loaded. Clicking a goal that is still
+waiting or running, or one that was skipped, shows a short notice instead.
+
 The server plugin exposes the queue over a `goalq.queue` RPC, and the TUI half subscribes to its
 `changed` event, so the sidebar updates as goals start and finish without refreshing.
 
