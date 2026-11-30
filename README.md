@@ -70,16 +70,36 @@ A user pause or a server restart is not counted as a failure.
 /goalq <objective>   append a goal; it starts when the queue is free
 /goalq status        show the backlog
 /goalq list          alias for status
+/goalq shunt         list movable goals with their sidebar numbers
+/goalq shunt 4 +1    move goal #4 to #3 if both are waiting
+/goalq shunt 4 -1    move goal #4 to #5 if both are waiting
+/goalq edit 4        open waiting goal #4's prompt for editing in the terminal
+/goalq delete 4      remove waiting goal #4 and renumber the queue
 /goalq resume        continue after a pause (reopens goals marked ~)
 /goalq clear         remove the queue; an already-running /goal keeps going
 /goalq help          show usage
 ```
+
+`shunt`, `edit`, and `delete` take the exact 1-based goal number shown in the sidebar and `/goalq list`.
+For example, if #1 is complete and #2 is running, `/goalq shunt` shows waiting goals starting at #3.
+The current goal and finished history stay in place. Shunting cannot move past them or out of the queue,
+and never starts a goal. Larger moves such as `+2` work too. Unstarted goals marked `[~]` can be
+changed while the queue is paused.
+
+`/goalq edit <number>` opens an editor with the existing prompt
+filled in. Press **Enter** to save the changes in place, or **Esc** to cancel. Editing does not start
+or move a goal. If the goal starts, is removed, or is edited elsewhere before you save, the edit is
+rejected rather than replacing a running goal or overwriting a newer prompt.
+
+`/goalq delete <number>` removes the waiting goal immediately and closes the gap in both lists and the sidebar.
 
 Quotes around an objective are optional and removed, matching `/goal`:
 
 ```text
 /goalq "Ship the release"
 ```
+
+Quote an objective that starts with `shunt`, `edit`, or `delete` to avoid invoking the command.
 
 ## Install
 
@@ -120,8 +140,8 @@ npm run typecheck
 ```
 
 The tests drive the plugin with a fake OpenCode context and fake `opencode.goal` RPC, covering enqueueing,
-sequential starts, success, failure, achievability evaluation, `~` skipping, resume, user pauses, and
-status rendering.
+sequential starts, shunting, editing, deletion, success, failure, achievability evaluation, `~` skipping, resume,
+user pauses, and status rendering.
 
 ## License
 

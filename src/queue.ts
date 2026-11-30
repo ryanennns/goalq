@@ -127,6 +127,17 @@ export function nextPending(queue: GoalQueue | undefined): GoalItem | undefined 
   return queue?.items.find((item) => item.status === "pending")
 }
 
+export function waitingSlots(queue: GoalQueue) {
+  const current = queue.items.findLastIndex((item) => item.status === "active")
+  return queue.items.flatMap((item, index) =>
+    index > current &&
+    item.startedAt === undefined && item.goalID === undefined &&
+    (item.status === "pending" || (queue.paused && item.status === "skipped"))
+      ? [{ item, index }]
+      : [],
+  )
+}
+
 export function counts(queue: GoalQueue): Counts {
   return {
     complete: queue.items.filter((item) => item.status === "complete").length,

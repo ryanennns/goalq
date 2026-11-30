@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin"
 import { achievabilityPrompt, parseAchievability, type Achievability } from "./judge.ts"
-import { QueueRpc } from "./rpc.ts"
+import { QueueRpc, type EditRequest, type SaveEditInput, type SaveEditResult } from "./rpc.ts"
 import {
   activeItem,
   addItem,
@@ -17,6 +17,7 @@ import {
   skipPending,
   summary,
   unpauseQueue,
+  waitingSlots,
   type GoalItem,
   type GoalQueue,
 } from "./queue.ts"
@@ -61,12 +62,17 @@ type Ctx = Parameters<Plugin.Plugin["setup"]>[0]
 
 const PREFIX = "goalq:queue:"
 const MAX_OBJECTIVE = 4_000
+const SHUNT_USAGE = "Usage: /goalq shunt <sidebar goal number> <+N|-N> (+N earlier, -N later)."
 
 const USAGE = [
-  "Usage: /goalq <objective> | status | list | resume | clear",
+  "Usage: /goalq <objective> | status | list | shunt | edit | delete | resume | clear",
   "  /goalq <objective>  append a goal and start it when the queue is free",
   "  /goalq status       show the queue; ✓ succeeded, × failed, ~ skipped, > running",
   "  /goalq list         alias for status",
+  "  /goalq shunt        show waiting goals with their sidebar numbers",
+  "  /goalq shunt 4 +1   move goal #4 to #3 if both are waiting; use -1 to move it later",
+  "  /goalq edit 4       edit waiting goal #4 in the terminal",
+  "  /goalq delete 4     remove waiting goal #4",
   "  /goalq resume       continue after a pause, reopening goals marked ~",
   "  /goalq clear        remove the queue (an already-running /goal keeps going)",
 ].join("\n")
@@ -77,6 +83,7 @@ export function createGoalQ(ctx: Ctx) {
   let goalCommandAvailable: boolean | undefined
   let disposed = false
   let publish: ((sessionID: string) => void) | undefined
+  let requestEdit: ((request: EditRequest) => Promise<void>) | undefined
 
   const readQueue = async (sessionID: string) =>
     decodeQueue(await ctx.storage.get(PREFIX + sessionID).catch(() => undefined))
@@ -133,6 +140,106 @@ export function createGoalQ(ctx: Ctx) {
     await notice(sessionID, queue ? formatQueue(queue) : "Goal queue is empty. Add a goal with /goalq <objective>.")
   }
 
+  const shunt = async (sessionID: string, args: string) => {
+    const match = /^([1-9]\d*)\s+([+-][1-9]\d*)$/.exec(args)
+    const position = Number(match?.[1])
+    const offset = Number(match?.[2])
+    if (args && (!Number.isSafeInteger(position) || !Number.isSafeInteger(offset))) {
+      await notice(sessionID, SHUNT_USAGE)
+      return
+    }
+
+    const message = await withLock(sessionID, async () => {
+      const queue = await readQueue(sessionID)
+      const slots = queue ? waitingSlots(queue) : []
+      if (!args) {
+        if (slots.length === 0) return "goalq: no goals waiting to be shunted."
+        return [
+          "Waiting goals — sidebar numbers:",
+          ...slots.map(({ item, index }) => `${index + 1}. ${oneLine(item.objective)}`),
+        ].join("\n")
+      }
+
+      const from = position - 1
+      const to = from - offset
+      const first = slots.findIndex(({ index }) => index === from)
+      const source = slots[first]
+      if (!queue || !source) return unavailableGoal(queue, position)
+      const last = slots.findIndex(({ index }) => index === to)
+      // Every position from the source through the destination must be movable.
+      if (last === -1 || last - first !== -offset) {
+        return `goalq: cannot shunt goal #${position} to #${to + 1}. The move must stay within waiting goals. Queue unchanged.`
+      }
+
+      const items = queue.items.slice()
+      items.splice(from, 1)
+      items.splice(to, 0, source.item)
+      await writeQueue({ ...queue, items, updatedAt: Date.now() })
+      return `goalq: shunted "${oneLine(source.item.objective)}" from #${position} to #${to + 1}.`
+    })
+    await notice(sessionID, message)
+  }
+
+  const openEditor = async (sessionID: string, args: string) => {
+    const position = parseGoalNumber(args)
+    if (position === undefined) {
+      await notice(sessionID, "Usage: /goalq edit <sidebar goal number>.")
+      return
+    }
+
+    const queue = await readQueue(sessionID)
+    const slot = queue && waitingSlots(queue).find(({ index }) => index === position - 1)
+    if (!slot) {
+      await notice(sessionID, unavailableGoal(queue, position))
+      return
+    }
+
+    await requestEdit?.({ sessionID, itemID: slot.item.id, position, objective: slot.item.objective })
+  }
+
+  const deleteWaiting = async (sessionID: string, args: string) => {
+    const position = parseGoalNumber(args)
+    if (position === undefined) {
+      await notice(sessionID, "Usage: /goalq delete <sidebar goal number>.")
+      return
+    }
+
+    const message = await withLock(sessionID, async () => {
+      const queue = await readQueue(sessionID)
+      const slot = queue && waitingSlots(queue).find(({ index }) => index === position - 1)
+      if (!queue || !slot) return unavailableGoal(queue, position)
+
+      const items = queue.items.slice()
+      items.splice(slot.index, 1)
+      await writeQueue({ ...queue, items, updatedAt: Date.now() })
+      return `goalq: deleted waiting goal #${position}: ${oneLine(slot.item.objective)}`
+    })
+    await notice(sessionID, message)
+  }
+
+  const saveEdit = async (input: SaveEditInput): Promise<SaveEditResult> => {
+    const { sessionID, itemID, original } = input
+    const objective = input.objective.trim()
+    if (!objective) return { ok: false, message: "A goal prompt cannot be empty." }
+    if (objective.length > MAX_OBJECTIVE)
+      return { ok: false, message: `A goal objective is limited to ${MAX_OBJECTIVE} characters (got ${objective.length}).` }
+
+    return withLock(sessionID, async () => {
+      const queue = await readQueue(sessionID)
+      const slot = queue && waitingSlots(queue).find(({ item }) => item.id === itemID)
+      if (!queue || !slot)
+        return { ok: false, message: "That goal is no longer waiting. It may have started or been removed." }
+      if (slot.item.objective !== original)
+        return { ok: false, message: "That goal was edited elsewhere. Run /goalq edit again to open the latest prompt." }
+      if (objective === original) return { ok: true, message: "Goal prompt unchanged." }
+
+      const items = queue.items.slice()
+      items[slot.index] = { ...slot.item, objective }
+      await writeQueue({ ...queue, items, updatedAt: Date.now() })
+      return { ok: true, message: "Goal prompt updated." }
+    })
+  }
+
   const enqueue = async (sessionID: string, objective: string) => {
     if (objective.length > MAX_OBJECTIVE)
       throw new Error(`A goal objective is limited to ${MAX_OBJECTIVE} characters (got ${objective.length}).`)
@@ -178,13 +285,13 @@ export function createGoalQ(ctx: Ctx) {
   }
 
   /**
-   * Start the oldest pending goal. The built-in /goal command owns the actual loop, its reviewer and its
+   * Start the first pending goal. The built-in /goal command owns the actual loop, its reviewer and its
    * continuation prompts; GoalQ only decides which objective runs next.
    */
-  const startNext = async (sessionID: string) => {
+  const startNext = async (sessionID: string, approval?: { item: GoalItem; notice: string }) => {
     if (disposed) return
 
-    const prepared = await withLock<StartReady | StartPaused | { finished: GoalQueue } | undefined>(
+    const prepared = await withLock<StartReady | StartPaused | { finished: GoalQueue } | "changed" | undefined>(
       sessionID,
       async () => {
         const queue = await readQueue(sessionID)
@@ -192,6 +299,7 @@ export function createGoalQ(ctx: Ctx) {
         if (queue.items.length > 0 && isTerminal(queue)) return { finished: queue }
 
         const item = nextPending(queue)
+        if (approval && !samePending(item, approval.item)) return "changed"
         if (!item) return undefined
 
         // `/goal` may already be running without GoalQ starting it. Do not hijack it.
@@ -212,7 +320,7 @@ export function createGoalQ(ctx: Ctx) {
       },
     )
 
-    if (!prepared) return
+    if (!prepared || prepared === "changed") return prepared
     if ("finished" in prepared) {
       await notice(sessionID, summary(prepared.finished))
       return
@@ -222,6 +330,7 @@ export function createGoalQ(ctx: Ctx) {
       return
     }
 
+    if (approval) await notice(sessionID, approval.notice)
     const position = prepared.queue.items.findIndex((item) => item.id === prepared.item.id) + 1
     await notice(
       sessionID,
@@ -263,43 +372,49 @@ export function createGoalQ(ctx: Ctx) {
   }
 
   const afterFailure = async (sessionID: string, failed: GoalItem) => {
-    const queue = await readQueue(sessionID)
-    if (!queue || queue.paused) return
+    while (!disposed) {
+      const queue = await readQueue(sessionID)
+      if (!queue || queue.paused || activeItem(queue)) return
+      const index = queue.items.findIndex((item) => item.id === failed.id)
+      if (index === -1) return
 
-    const index = queue.items.findIndex((item) => item.id === failed.id)
-    const next = queue.items.slice(index + 1).find((item) => item.status === "pending")
-    if (!next) {
-      // Nothing left to evaluate. startNext posts the final summary.
-      await startNext(sessionID)
+      const next = nextPending(queue)
+      if (!next) {
+        // Nothing left to evaluate. startNext posts the final summary.
+        await startNext(sessionID)
+        return
+      }
+
+      const nextPosition = queue.items.indexOf(next) + 1
+      const verdict = await evaluateNext(sessionID, failed, next)
+      // A shunt or edit can invalidate the check. Make sure the same prompt is still next.
+      if (verdict.achievable) {
+        const result = await startNext(sessionID, {
+          item: next,
+          notice: [
+            `goalq: goal ${index + 1} failed: ${oneLine(failed.reason ?? "no reason given")}`,
+            `Goal ${nextPosition} is still achievable: ${oneLine(verdict.reason)}`,
+            "Continuing with the queue.",
+          ].join("\n"),
+        })
+        if (result === "changed") continue
+        return
+      }
+
+      const paused = await withLock(sessionID, async () => {
+        const current = await readQueue(sessionID)
+        if (!current || current.paused || activeItem(current)) return undefined
+        if (!samePending(nextPending(current), next)) return "changed" as const
+
+        const reason = `Goal ${index + 1} failed and goal ${nextPosition} is not achievable after that: ${verdict.reason}`
+        const updated = skipPending(pauseQueue(current, reason, Date.now()), reason, Date.now())
+        await writeQueue(updated)
+        return updated
+      })
+      if (paused === "changed") continue
+      if (paused) await notice(sessionID, formatQueue(paused))
       return
     }
-
-    const verdict = await evaluateNext(sessionID, failed, next)
-    if (verdict.achievable) {
-      await notice(
-        sessionID,
-        [
-          `goalq: goal ${index + 1} failed: ${oneLine(failed.reason ?? "no reason given")}`,
-          `Goal ${index + 2} is still achievable: ${oneLine(verdict.reason)}`,
-          "Continuing with the queue.",
-        ].join("\n"),
-      )
-      await startNext(sessionID)
-      return
-    }
-
-    const paused = await withLock(sessionID, async () => {
-      const current = await readQueue(sessionID)
-      if (!current || current.paused) return undefined
-      const stillNext = current.items.find((item) => item.id === next.id)
-      if (stillNext?.status !== "pending") return undefined
-
-      const reason = `Goal ${index + 1} failed and goal ${index + 2} is not achievable after that: ${verdict.reason}`
-      const updated = skipPending(pauseQueue(current, reason, Date.now()), reason, Date.now())
-      await writeQueue(updated)
-      return updated
-    })
-    if (paused) await notice(sessionID, formatQueue(paused))
   }
 
   const evaluateNext = async (sessionID: string, failed: GoalItem, next: GoalItem): Promise<Achievability> => {
@@ -455,7 +570,14 @@ export function createGoalQ(ctx: Ctx) {
 
   const handleCommand = async (input: CommandInvocation) => {
     const sessionID = input.sessionID
-    const text = unquote(input.prompt.text.trim())
+    const raw = input.prompt.text.trim()
+    const shuntCommand = /^shunt(?:\s+([\s\S]*))?$/i.exec(raw)
+    if (shuntCommand) return shunt(sessionID, shuntCommand[1] ?? "")
+    const editCommand = /^edit(?:\s+([\s\S]*))?$/i.exec(raw)
+    if (editCommand) return openEditor(sessionID, editCommand[1] ?? "")
+    const deleteCommand = /^delete(?:\s+([\s\S]*))?$/i.exec(raw)
+    if (deleteCommand) return deleteWaiting(sessionID, deleteCommand[1] ?? "")
+    const text = unquote(raw)
     const control = text.toLowerCase()
 
     if (text === "" || control === "status" || control === "list") return showStatus(sessionID)
@@ -484,7 +606,7 @@ export function createGoalQ(ctx: Ctx) {
     await ctx.command.transform((editor) => {
       editor.add({
         name: "goalq",
-        description: "queue /goal objectives and run them in order [status|list|resume|clear]",
+        description: "queue /goal objectives and run them in order [status|list|shunt|edit|delete|resume|clear]",
         execute: (input) => handleCommand(input),
       })
     })
@@ -495,10 +617,12 @@ export function createGoalQ(ctx: Ctx) {
         if (typeof sessionID !== "string") return null
         return (await readQueue(sessionID)) ?? null
       },
+      saveEdit: (input) => saveEdit(input as SaveEditInput),
     })
     publish = (sessionID) => {
       void queueRpc.events.emit("changed", { sessionID }).catch((error) => log("could not publish the queue", error))
     }
+    requestEdit = (request) => queueRpc.events.emit("editRequested", request)
 
     const unsubscribe = goal.events.on("changed", (event) => {
       const data = event.data
@@ -512,6 +636,7 @@ export function createGoalQ(ctx: Ctx) {
     return async () => {
       disposed = true
       publish = undefined
+      requestEdit = undefined
       unsubscribe()
       await queueRpc.dispose()
     }
@@ -531,6 +656,21 @@ function isInterruption(reason: string) {
 
 function sameObjective(a: string, b: string) {
   return a.trim() === b.trim()
+}
+
+function samePending(item: GoalItem | undefined, checked: GoalItem) {
+  return item?.id === checked.id && item.objective === checked.objective
+}
+
+function parseGoalNumber(text: string) {
+  const position = Number(text)
+  return /^[1-9]\d*$/.test(text) && Number.isSafeInteger(position) ? position : undefined
+}
+
+function unavailableGoal(queue: GoalQueue | undefined, position: number) {
+  return queue?.items[position - 1]
+    ? `goalq: goal #${position} is not an unstarted waiting goal. Queue unchanged.`
+    : `goalq: no goal #${position} in the queue. Use the numbers in the sidebar or /goalq list.`
 }
 
 function oneLine(text: string) {

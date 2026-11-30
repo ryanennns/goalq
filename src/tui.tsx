@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin/tui"
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show } from "solid-js"
+import { registerGoalEditor } from "./edit-tui.ts"
 import { checkbox, decodeQueue, type GoalItem, type GoalQueue } from "./queue.ts"
 import { QueueRpc } from "./rpc.ts"
 
@@ -116,5 +117,6 @@ export default Plugin.define({
       append: "sidebar.content",
       render: (props) => <SidebarQueue context={context} sessionID={props.sessionID} />,
     })
+    return registerGoalEditor(context)
   },
 })
